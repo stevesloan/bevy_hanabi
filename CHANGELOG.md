@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   among other transparent objects at the first instance's position. Each instance
   is now drawn on its own at its own position; the simulation passes still run
   the batch at once.
+- Fixed an effect alone in its slab drawing nothing after a change reallocated it, such as
+  to its material's textures.
 
 ## [0.20.0] 2026-11-01
 
