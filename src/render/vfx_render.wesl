@@ -27,6 +27,7 @@ struct VertexOutput {
     @location(2) normal: vec3<f32>,
     @if(NEEDS_PARTICLE_FRAGMENT)
     @location(3) @interpolate(flat) slab_particle_index: u32,
+{{VARYINGS}}
 }
 
 // Global bindings
@@ -312,6 +313,8 @@ fn vertex(
     let normal = inverse_transpose_mat3(mat3x3(axis_x, axis_y, axis_z)) * vertex_normal;
     @if(NEEDS_NORMAL)
     out.normal = transform_normal_simulation_to_world(normal);
+
+{{VERTEX_OUTPUT}}
 
     return out;
 }

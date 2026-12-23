@@ -43,7 +43,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{hash_map::DefaultHasher, BTreeSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
 };
 
@@ -399,8 +399,15 @@ pub struct RenderContext<'a> {
     pub particle_layout: &'a ParticleLayout,
     /// Main particle rendering code for the vertex shader.
     pub vertex_code: String,
+    /// Code for the end of the vertex shader, once the vertex is placed: it
+    /// reads `sim_position`, the vertex's position in simulation space, and
+    /// writes the [`varyings`](Self::varyings) to `out`.
+    pub vertex_output_code: String,
     /// Main particle rendering code for the fragment shader.
     pub fragment_code: String,
+    /// Values the vertex shader hands the fragment shader, by name, each with
+    /// its WGSL type; see [`RenderContext::add_varying()`].
+    pub varyings: BTreeMap<String, String>,
     /// Extra functions emitted at top level, which `vertex_code` and
     /// `fragment_code` can call.
     pub render_extra: String,
@@ -442,7 +449,9 @@ impl<'a> RenderContext<'a> {
             property_layout,
             particle_layout,
             vertex_code: String::new(),
+            vertex_output_code: String::new(),
             fragment_code: String::new(),
+            varyings: BTreeMap::new(),
             render_extra: String::new(),
             imports: BTreeSet::new(),
             texture_layout,
@@ -473,6 +482,17 @@ impl<'a> RenderContext<'a> {
     /// shader.
     pub fn set_needs_particle_fragment(&mut self) {
         self.needs_particle_fragment = true;
+    }
+
+    /// Hand a value from the vertex shader to the fragment shader, interpolated
+    /// across the particle: written as `out.name` in
+    /// [`vertex_output_code`](Self::vertex_output_code), 0 unless it is, and
+    /// read as `in.name` in [`fragment_code`](Self::fragment_code).
+    ///
+    /// `ty` is the value's WGSL type, a floating-point scalar or vector. Two
+    /// modifiers adding the same name share the value.
+    pub fn add_varying(&mut self, name: impl Into<String>, ty: impl Into<String>) {
+        self.varyings.insert(name.into(), ty.into());
     }
 
     /// Import a shader item by its full path (`some_crate::module::item`) at

@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `ShaderWriter::add_import()` and `RenderContext::add_import()`: a modifier can import
   a shader item registered as a shader library, such as another crate's functions, by its full
   path. Each is imported once, at the top of its stage's shader.
+- Added `RenderContext::add_varying()` and `RenderContext::vertex_output_code`: a render modifier
+  can work a value out per vertex, once the vertex is placed, and read it interpolated in its
+  fragment code, rather than work it out for every pixel of every overlapping particle.
 
 ### Fixed
 
