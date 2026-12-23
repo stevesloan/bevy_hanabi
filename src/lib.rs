@@ -1681,7 +1681,9 @@ fn append_spawn_events_{0}(base_child_index: u32, particle_index: u32, count: u3
         // Generate the shader code for the render shader
         let (
             vertex_code,
+            vertex_output_code,
             fragment_code,
+            varyings_code,
             render_extra,
             render_imports,
             alpha_cutoff_code,
@@ -1743,7 +1745,9 @@ fn append_spawn_events_{0}(base_child_index: u32, particle_index: u32, count: u3
 
             (
                 render_context.vertex_code,
+                render_context.vertex_output_code,
                 render_context.fragment_code,
+                varying_lines(&render_context.varyings),
                 render_context.render_extra,
                 import_lines(&render_context.imports),
                 alpha_cutoff_code,
@@ -1849,6 +1853,8 @@ fn append_spawn_events_{0}(base_child_index: u32, particle_index: u32, count: u3
             .replace("{{PROPERTIES_BINDING}}", &properties_binding_code)
             .replace("{{MATERIAL_BINDINGS}}", &material_bindings_code)
             .replace("{{VERTEX_MODIFIERS}}", &vertex_code)
+            .replace("{{VERTEX_OUTPUT}}", &vertex_output_code)
+            .replace("{{VARYINGS}}", &varyings_code)
             .replace("{{FRAGMENT_MODIFIERS}}", &fragment_code)
             .replace("{{RENDER_EXTRA}}", &render_extra)
             .replace("{{IMPORTS}}", &render_imports)
@@ -2448,6 +2454,17 @@ fn import_lines(items: &std::collections::BTreeSet<String>) -> String {
         .collect()
 }
 
+/// One `VertexOutput` field per varying, for the render template's
+/// `{{VARYINGS}}`, at the locations after the template's own.
+fn varying_lines(varyings: &std::collections::BTreeMap<String, String>) -> String {
+    const FIRST_LOCATION: usize = 4;
+    varyings
+        .iter()
+        .enumerate()
+        .map(|(i, (name, ty))| format!("    @location({}) {name}: {ty},\n", FIRST_LOCATION + i))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::DerefMut;
@@ -2849,6 +2866,91 @@ else { return c1; }
         assert!(!sources.render_shader_source.contains("{{IMPORTS}}"));
     }
 
+    /// Tints a particle by its height, worked out per vertex.
+    #[derive(Debug, Clone, Reflect)]
+    struct HeightTint;
+
+    impl Modifier for HeightTint {
+        fn context(&self) -> ModifierContext {
+            ModifierContext::Render
+        }
+
+        fn as_render(&self) -> Option<&dyn RenderModifier> {
+            Some(self)
+        }
+
+        fn as_render_mut(&mut self) -> Option<&mut dyn RenderModifier> {
+            Some(self)
+        }
+
+        fn into_boxed_render(self: Box<Self>) -> Option<Box<dyn RenderModifier>> {
+            Some(self)
+        }
+
+        fn attributes(&self) -> std::borrow::Cow<'_, [Attribute]> {
+            std::borrow::Cow::Borrowed(&[Attribute::POSITION])
+        }
+
+        fn boxed_clone(&self) -> BoxedModifier {
+            Box::new(self.clone())
+        }
+
+        fn apply(&self, _module: &mut Module, context: &mut ShaderWriter) -> Result<(), ExprError> {
+            Err(ExprError::InvalidModifierContext(
+                context.modifier_context(),
+                ModifierContext::Render,
+                "",
+            ))
+        }
+    }
+
+    impl RenderModifier for HeightTint {
+        fn apply_render(
+            &self,
+            _module: &mut Module,
+            context: &mut RenderContext,
+        ) -> Result<(), ExprError> {
+            context.add_varying("height_tint", "vec3<f32>");
+            context.vertex_output_code += "    out.height_tint = vec3<f32>(transform_position_simulation_to_world(sim_position).y);\n";
+            context.fragment_code +=
+                "    color = vec4<f32>(color.rgb * in.height_tint, color.a);\n";
+            Ok(())
+        }
+
+        fn boxed_render_clone(&self) -> Box<dyn RenderModifier> {
+            Box::new(self.clone())
+        }
+
+        fn as_modifier(&self) -> &dyn Modifier {
+            self
+        }
+    }
+
+    /// A value two modifiers hand to the fragment shader is declared once, and
+    /// written after the vertex is placed.
+    #[test]
+    fn varyings_reach_the_fragment_shader() {
+        let mut module = Module::default();
+        let zero = module.lit(Vec3::ZERO);
+        let asset = EffectAsset::new(256, SpawnerSettings::rate(32.0.into()), module)
+            .init(SetAttributeModifier::new(Attribute::POSITION, zero))
+            .render(HeightTint)
+            .render(HeightTint);
+        let render = EffectShaderSources::generate(&asset, None, 0)
+            .unwrap()
+            .render_shader_source;
+        assert_eq!(
+            render
+                .matches("@location(4) height_tint: vec3<f32>,")
+                .count(),
+            1,
+            "{render}"
+        );
+        assert!(render.find("let sim_position") < render.find("out.height_tint ="));
+        assert!(!render.contains("{{VARYINGS}}"));
+        assert!(!render.contains("{{VERTEX_OUTPUT}}"));
+    }
+
     #[test]
     fn test_effect_shader_source() {
         // Empty particle layout
@@ -2877,7 +2979,8 @@ else { return c1; }
         let zero = module.lit(Vec3::ZERO);
         let asset = EffectAsset::new(256, SpawnerSettings::rate(32.0.into()), module)
             .with_simulation_space(SimulationSpace::Local)
-            .init(SetAttributeModifier::new(Attribute::POSITION, zero));
+            .init(SetAttributeModifier::new(Attribute::POSITION, zero))
+            .render(HeightTint);
         assert_eq!(asset.simulation_space, SimulationSpace::Local);
         let res = EffectShaderSources::generate(&asset, None, 0);
         assert!(res.is_ok());
