@@ -232,7 +232,9 @@ fn batcher_odd_even_mergesort(data: ptr<function, array<KeyValuePair, numItemPer
                         let idx0 = i0;
                         let idx1 = i1;
                         if (compare_greater(data[idx0], data[idx1])) {
-                            let kv = data[idx0];
+                            // A `var`: with a `let`, Adreno reads `data[idx0]` again below,
+                            // after it's overwritten, and both slots end up the same pair.
+                            var kv = data[idx0];
                             data[idx0] = data[idx1];
                             data[idx1] = kv;
                         }
