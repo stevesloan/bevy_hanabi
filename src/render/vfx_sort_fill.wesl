@@ -12,7 +12,7 @@ struct KeyValuePair {
 }
 
 struct SortBuffer {
-    count: atomic<i32>,
+    count: i32,
     pairs: array<KeyValuePair>,
 }
 
@@ -51,8 +51,12 @@ fn sort_fill(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let key_offset = particle_offset + effect_metadatas[effect_metadata_index].sort_key_offset;
     let key2_offset = particle_offset + effect_metadatas[effect_metadata_index].sort_key2_offset;
 
-    let pair_index = atomicAdd(&sort_buffer.count, 1);
-    sort_buffer.pairs[pair_index].key = particle_buffer.data[key_offset];
-    sort_buffer.pairs[pair_index].key2 = particle_buffer.data[key2_offset];
-    sort_buffer.pairs[pair_index].value = particle_index;
+    // The alive rows are packed, so each pair takes its row's place. The buffer
+    // is shared by every sorted effect, and still has the last one's count.
+    if (thread_index == 0u) {
+        sort_buffer.count = i32(count);
+    }
+    sort_buffer.pairs[thread_index].key = particle_buffer.data[key_offset];
+    sort_buffer.pairs[thread_index].key2 = particle_buffer.data[key2_offset];
+    sort_buffer.pairs[thread_index].value = particle_index;
 }

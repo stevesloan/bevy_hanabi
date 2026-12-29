@@ -474,53 +474,26 @@ fn real_ribbon_sort_chain_isolated_per_instance() -> Result<(), Box<dyn std::err
     let mut encoder = wgpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("hanabi:test:ribbon:chain"),
     });
+    // All in one pass, as the real chain is.
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("hanabi:test:ribbon:chain"),
+        timestamp_writes: None,
+    });
     for instance in 0..2 {
-        encoder.clear_buffer(&sort_buffer, 0, Some(4));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hanabi:test:ribbon:fill"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&fill_pipeline);
-            pass.set_bind_group(
-                0,
-                &fill_bg,
-                &[(instance * storage_alignment as usize) as u32],
-            );
-            pass.dispatch_workgroups_indirect(
-                &dispatch_buffer,
-                instance as u64 * std::mem::size_of::<GpuDispatchIndirectArgs>() as u64,
-            );
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hanabi:test:ribbon:sort"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&sort_pipeline);
-            pass.set_bind_group(0, &sort_bg, &[]);
-            pass.dispatch_workgroups_indirect(
-                &dispatch_buffer,
-                instance as u64 * std::mem::size_of::<GpuDispatchIndirectArgs>() as u64,
-            );
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hanabi:test:ribbon:copy"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&copy_pipeline);
-            pass.set_bind_group(
-                0,
-                &copy_bg,
-                &[(instance * storage_alignment as usize) as u32, 0],
-            );
-            pass.dispatch_workgroups_indirect(
-                &dispatch_buffer,
-                instance as u64 * std::mem::size_of::<GpuDispatchIndirectArgs>() as u64,
-            );
-        }
+        let spawner_offset = (instance * storage_alignment as usize) as u32;
+        let dispatch_offset =
+            instance as u64 * std::mem::size_of::<GpuDispatchIndirectArgs>() as u64;
+        pass.set_pipeline(&fill_pipeline);
+        pass.set_bind_group(0, &fill_bg, &[spawner_offset]);
+        pass.dispatch_workgroups_indirect(&dispatch_buffer, dispatch_offset);
+        pass.set_pipeline(&sort_pipeline);
+        pass.set_bind_group(0, &sort_bg, &[]);
+        pass.dispatch_workgroups_indirect(&dispatch_buffer, dispatch_offset);
+        pass.set_pipeline(&copy_pipeline);
+        pass.set_bind_group(0, &copy_bg, &[spawner_offset, 0]);
+        pass.dispatch_workgroups_indirect(&dispatch_buffer, dispatch_offset);
     }
+    drop(pass);
     submit_and_wait(&device, &queue, encoder.finish());
 
     let indirect_out = readback_vec::<u32>(
@@ -653,12 +626,11 @@ fn sort_depth_slices(distances: &[f32], edges: &[f32]) -> ([u32; 8], Vec<u32>, V
         contents: cast_slice(&[0_u32, merge_params.len() as u32 % 2]),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let sort_buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+    let sort_buffer = wgpu_device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("hanabi:test:slices:sort"),
-        // Both ping-pong halves.
-        size: 4 + 2 * 12 * count as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        // The count another effect's sort left, then both ping-pong halves.
+        contents: cast_slice(&[&[99_u32][..], &vec![0; 2 * 3 * count as usize]].concat()),
+        usage: wgpu::BufferUsages::STORAGE,
     });
     // Band counts zeroed, as the indirect pass leaves them; the effect's own
     // and the rows around them hold a marker.
@@ -790,7 +762,6 @@ fn sort_depth_slices(distances: &[f32], edges: &[f32]) -> ([u32; 8], Vec<u32>, V
     let mut encoder = wgpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("hanabi:test:slices:chain"),
     });
-    encoder.clear_buffer(&sort_buffer, 0, Some(4));
     let merge_bgl = wgpu_device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("hanabi:test:slices:merge:bgl"),
         entries: &[storage(0, false, false), storage(1, true, true)],
@@ -840,16 +811,17 @@ fn sort_depth_slices(distances: &[f32], edges: &[f32]) -> ([u32; 8], Vec<u32>, V
         ));
     }
     passes.push((&copy_pipeline, &copy_bg, vec![0, 0], per_thread));
-    // A pass each, as the real chain: storage writes are visible to the next.
+    // All in one pass, as the real chain is.
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("hanabi:test:slices:pass"),
+        timestamp_writes: None,
+    });
     for (pipeline, bind_group, offsets, workgroups) in &passes {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hanabi:test:slices:pass"),
-            timestamp_writes: None,
-        });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, *bind_group, offsets);
         pass.dispatch_workgroups(*workgroups, 1, 1);
     }
+    drop(pass);
     submit_and_wait(&device, &queue, encoder.finish());
 
     let spawner_out =
