@@ -16,6 +16,7 @@ use bevy::{
             *,
         },
         renderer::RenderDevice,
+        settings::WgpuLimits,
     },
     utils::default,
 };
@@ -231,7 +232,7 @@ pub struct ParticleSlab {
 
 impl ParticleSlab {
     /// Minimum buffer capacity to allocate, in number of particles.
-    pub const MIN_CAPACITY: u32 = 65536; // at least 64k particles
+    pub const MIN_CAPACITY: u32 = 1024;
 
     /// Create a new slab and the GPU resources to back it up.
     ///
@@ -624,6 +625,17 @@ impl ParticleSlab {
     }
 }
 
+/// Number of particles with the given layout which fit in the largest buffer
+/// the device can bind.
+fn max_slab_capacity(limits: &WgpuLimits, particle_layout: &ParticleLayout) -> u32 {
+    let max_bytes = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    // The indirect index buffer has 3 u32 per particle.
+    let item_size = particle_layout.min_binding_size().get().max(12);
+    (max_bytes / item_size).min(u32::MAX as u64) as u32
+}
+
 /// A single cached effect in the [`EffectCache`].
 #[derive(Debug, Component)]
 pub(crate) struct CachedEffect {
@@ -843,10 +855,18 @@ impl EffectCache {
     }
 
     /// Insert a new effect instance in the cache.
+    ///
+    /// Instances of an effect can only be batched together inside a same slab.
+    /// If a new slab is needed, it's sized for the `expected` total capacity of
+    /// the instances of that effect about to be inserted, including this one,
+    /// and to at least double the capacity already allocated for that effect.
+    /// So the number of slabs of an effect stays small however its instances
+    /// are spawned, without reserving much more than it uses.
     pub fn insert(
         &mut self,
         asset: Handle<EffectAsset>,
         capacity: u32,
+        expected: u32,
         particle_layout: &ParticleLayout,
     ) -> CachedEffect {
         trace!("Inserting new effect into cache: capacity={capacity}");
@@ -885,10 +905,20 @@ impl EffectCache {
                     byte_size
                 );
                 let slab_id = SlabId::new(index as u32);
+                let allocated = self
+                    .particle_slabs
+                    .iter()
+                    .flatten()
+                    .filter(|slab| slab.is_compatible(&asset, particle_layout))
+                    .fold(0u32, |total, slab| total.saturating_add(slab.capacity));
+                let slab_capacity = expected
+                    .max(allocated)
+                    .min(max_slab_capacity(&self.render_device.limits(), particle_layout))
+                    .max(capacity);
                 let mut slab = ParticleSlab::new(
                     slab_id,
                     asset,
-                    capacity,
+                    slab_capacity,
                     particle_layout.clone(),
                     &self.render_device,
                 );
@@ -1494,7 +1524,7 @@ mod gpu_tests {
         let item_size = l32.size();
 
         // Insert an effect
-        let effect1 = effect_cache.insert(asset.clone(), capacity, &l32);
+        let effect1 = effect_cache.insert(asset.clone(), capacity, capacity, &l32);
         //assert!(effect1.is_valid());
         let slice1 = &effect1.slice;
         assert_eq!(slice1.len(), capacity);
@@ -1506,7 +1536,7 @@ mod gpu_tests {
         assert_eq!(effect_cache.slabs().len(), 1);
 
         // Insert a second copy of the same effect
-        let effect2 = effect_cache.insert(asset.clone(), capacity, &l32);
+        let effect2 = effect_cache.insert(asset.clone(), capacity, capacity, &l32);
         //assert!(effect2.is_valid());
         let slice2 = &effect2.slice;
         assert_eq!(slice2.len(), capacity);
@@ -1530,7 +1560,7 @@ mod gpu_tests {
         }
 
         // Regression #60
-        let effect3 = effect_cache.insert(asset, capacity, &l32);
+        let effect3 = effect_cache.insert(asset, capacity, capacity, &l32);
         //assert!(effect3.is_valid());
         let slice3 = &effect3.slice;
         assert_eq!(slice3.len(), capacity);
@@ -1547,5 +1577,45 @@ mod gpu_tests {
             assert!(slabs[0].is_some()); // id3
             assert!(slabs[1].is_some()); // id2
         }
+    }
+
+    #[test]
+    fn slab_capacity() {
+        let renderer = MockRenderer::new();
+        let render_device = renderer.device();
+        let l32 = ParticleLayout::new().append(F4A).append(F4B).build();
+        let mut effect_cache = EffectCache::new(render_device.clone());
+        let asset = Handle::<EffectAsset>::default();
+        let capacities = |effect_cache: &EffectCache| {
+            effect_cache
+                .slabs()
+                .iter()
+                .flatten()
+                .map(|slab| slab.capacity)
+                .collect::<Vec<_>>()
+        };
+
+        // Instances spawned together share a slab with room for them all.
+        for index in 0..10 {
+            effect_cache.insert(asset.clone(), 1000, (10 - index) * 1000, &l32);
+        }
+        assert_eq!(capacities(&effect_cache), [10_000]);
+
+        // Instances spawned one by one need few slabs.
+        for _ in 0..70 {
+            effect_cache.insert(asset.clone(), 1000, 1000, &l32);
+        }
+        assert_eq!(capacities(&effect_cache), [10_000, 10_000, 20_000, 40_000]);
+
+        // A small effect only takes the minimum.
+        let mut effect_cache = EffectCache::new(render_device.clone());
+        effect_cache.insert(asset.clone(), 16, 16, &l32);
+        assert_eq!(capacities(&effect_cache), [ParticleSlab::MIN_CAPACITY]);
+
+        // A slab is never larger than what can be bound.
+        let max = max_slab_capacity(&render_device.limits(), &l32);
+        let mut effect_cache = EffectCache::new(render_device);
+        effect_cache.insert(asset, 16, u32::MAX, &l32);
+        assert_eq!(capacities(&effect_cache), [max]);
     }
 }
