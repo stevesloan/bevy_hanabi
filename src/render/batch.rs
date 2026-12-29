@@ -136,6 +136,11 @@ pub(crate) struct BatchEffectData {
     /// dynamic offset usage. For an effect drawn in depth slices, the band
     /// infos follow it, nearest first.
     pub render_batch_info_offset: u32,
+    /// The most particles that can be alive, up to the capacity (see
+    /// [`EffectAliveBound`]).
+    ///
+    /// [`EffectAliveBound`]: crate::EffectAliveBound
+    pub max_alive: u32,
 }
 
 /// Batch of effects dispatched and rendered together.
@@ -146,8 +151,6 @@ pub(crate) struct EffectBatch {
     /// Handle of the underlying effect asset describing the effect. The batch
     /// only contains effect instances of the same asset.
     pub handle: Handle<EffectAsset>,
-    /// Effect instance capacity, in number of particles.
-    pub capacity: u32,
     /// ID of the particle slab in the [`EffectBuffer`] where all the batched
     /// effects are stored.
     ///
@@ -856,7 +859,6 @@ impl EffectBatch {
         EffectBatch {
             batch_info_id: u32::MAX, // allocated later once the batch is completed
             handle: extracted_effect.handle.clone(),
-            capacity: extracted_effect.capacity,
             slab_id: input.effect_slice.slab_id,
             spawn_info,
             init_and_update_pipeline_ids: input.init_and_update_pipeline_ids,
@@ -877,6 +879,7 @@ impl EffectBatch {
                 sort_fill_indirect_dispatch_index: None,
                 sort_indirect_dispatch_index: None,
                 render_batch_info_offset: u32::MAX,
+                max_alive: extracted_spawner.max_alive,
             }],
             particle_layout: input.effect_slice.particle_layout.clone(),
             layout_flags: extracted_effect.layout_flags,

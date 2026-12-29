@@ -77,9 +77,9 @@ use crate::{
         batch::{BatchInput, EffectDrawBatch, EffectSorter, InitAndUpdatePipelineIds},
         effect_cache::{AnyDrawIndirectArgs, CachedDrawIndirectArgs, SlabId},
     },
-    AlphaMode, Attribute, CompiledParticleEffect, EffectProperties, EffectShaders,
-    EffectSimulation, EffectSortPoint, EffectSpawner, EffectVisibilityClass, HanabiMainCamera,
-    ParticleLayout, PropertyLayout, SimulationCondition, TextureLayout,
+    AlphaMode, Attribute, CompiledParticleEffect, EffectAliveBound, EffectProperties,
+    EffectShaders, EffectSimulation, EffectSortPoint, EffectSpawner, EffectVisibilityClass,
+    HanabiMainCamera, ParticleLayout, PropertyLayout, SimulationCondition, TextureLayout,
 };
 
 mod aligned_buffer_vec;
@@ -2415,6 +2415,9 @@ pub(crate) struct ExtractedSpawner {
     /// World-space point the effect is ordered by among transparent objects:
     /// its [`EffectSortPoint`], else its origin.
     pub sort_point: Vec3,
+    /// The most particles that can be alive: its [`EffectAliveBound`], up to
+    /// its capacity.
+    pub max_alive: u32,
     /// Is the effect visible this frame?
     pub is_visible: bool,
 }
@@ -2687,6 +2690,7 @@ pub(crate) fn extract_effects(
             Option<Ref<EffectProperties>>,
             &GlobalTransform,
             Option<&EffectSortPoint>,
+            Option<&EffectAliveBound>,
         )>,
     >,
     // Render world effects extracted from a previous frame, if any
@@ -2714,6 +2718,7 @@ pub(crate) fn extract_effects(
         maybe_properties,
         transform,
         maybe_sort_point,
+        maybe_alive_bound,
     ) in q_effects.iter()
     {
         // Check if shaders are configured
@@ -2879,6 +2884,7 @@ pub(crate) fn extract_effects(
             prng_seed: compiled_effect.prng_seed,
             transform: *transform,
             sort_point: EffectSortPoint::resolve(maybe_sort_point, transform),
+            max_alive: EffectAliveBound::resolve(maybe_alive_bound, asset.capacity()),
             is_visible,
         };
         trace!(
@@ -2915,7 +2921,7 @@ pub(crate) fn extract_effects(
 
         // Extract the parent, if any, and resolve its render entity
         let parent_render_entity = if let Some(main_entity) = compiled_effect.parent {
-            let Ok((_, render_entity, _, _, _, _, _, _, _)) = q_effects.get(main_entity) else {
+            let Ok((_, render_entity, _, _, _, _, _, _, _, _)) = q_effects.get(main_entity) else {
                 error!(
                     "Failed to resolve render entity of parent with main entity {:?}.",
                     main_entity
@@ -7164,7 +7170,8 @@ fn draw<'w>(
     params: &mut DrawEffectsSystemState,
 ) {
     // Adreno 740 (Quest 3) drivers hang the GPU on these indirect draws, so
-    // Android draws every slot and the vertex shader culls the dead ones.
+    // Android draws every slot that can be alive and the vertex shader culls
+    // the dead ones.
     let direct = cfg!(target_os = "android");
     let (
         effects_meta,
@@ -7297,7 +7304,7 @@ fn draw<'w>(
                     pass.draw_indexed(
                         index_buffer_slice.range.clone(),
                         vertex_buffer_slice.range.start as i32,
-                        0..effect_batch.capacity,
+                        0..effect_data.max_alive,
                     );
                 } else {
                     pass.draw_indexed_indirect(indirect_buffer, draw_indirect_offset);
@@ -7330,7 +7337,7 @@ fn draw<'w>(
                 let draw_indirect_offset =
                     draw_indirect_index as u64 * GpuDrawIndexedIndirectArgs::SHADER_SIZE.get();
                 if direct {
-                    pass.draw(vertex_buffer_slice.range.clone(), 0..effect_batch.capacity);
+                    pass.draw(vertex_buffer_slice.range.clone(), 0..effect_data.max_alive);
                 } else {
                     pass.draw_indirect(indirect_buffer, draw_indirect_offset);
                 }
@@ -7528,12 +7535,12 @@ impl<'a> HanabiComputePass<'a> {
     }
 }
 
-/// Workgroups of a merge pass over `capacity` items, `[x, y]`: one thread
+/// Workgroups of a merge pass over `count` items, `[x, y]`: one thread
 /// per item, in rows no wider than a dispatch dimension may be.
-fn merge_workgroups(capacity: u32) -> [u32; 2] {
+fn merge_workgroups(count: u32) -> [u32; 2] {
     // `MAX_WORKGROUPS_PER_ROW` in `vfx_sort_merge.wesl`.
     const MAX_WORKGROUPS_PER_ROW: u32 = 65535;
-    let workgroups = capacity.div_ceil(64);
+    let workgroups = count.div_ceil(64);
     [
         workgroups.min(MAX_WORKGROUPS_PER_ROW),
         workgroups.div_ceil(MAX_WORKGROUPS_PER_ROW).max(1),
@@ -8125,6 +8132,10 @@ fn simulate(
                 // and it's not clear that adding a third key is
                 // faster than doing multiple dispatches.
                 for (effect_index, effect_data) in effect_batch.effect_data.iter().enumerate() {
+                    // Nothing alive has no order.
+                    if effect_data.max_alive == 0 {
+                        continue;
+                    }
                     let Some(fill_indirect_dispatch_index) =
                         effect_data.sort_fill_indirect_dispatch_index
                     else {
@@ -8203,9 +8214,9 @@ fn simulate(
                     // sorted. Since we don't know (from CPU) the number of
                     // particles, and so the
                     // number of required passes, we over-estimate from the
-                    // total effect capacity.
+                    // most that can be alive.
                     let block_size = 1024; // see shader
-                    let num_blocks = effect_batch.capacity.div_ceil(block_size);
+                    let num_blocks = effect_data.max_alive.div_ceil(block_size);
                     let num_passes = if num_blocks > 1 {
                         32 - (num_blocks - 1).leading_zeros() // log2(n-1) rounded up
                     } else {
@@ -8229,11 +8240,11 @@ fn simulate(
                             );
                             compute_pass.set_bind_group(0, bind_group, &[offset]);
 
-                            // One thread per item, up to the capacity
+                            // One thread per item that can be alive,
                             // since the count is only known on the GPU;
                             // rows of `MAX_WORKGROUPS_PER_ROW` (see
                             // shader).
-                            let [x, y] = merge_workgroups(effect_batch.capacity);
+                            let [x, y] = merge_workgroups(effect_data.max_alive);
                             compute_pass.dispatch_workgroups(x, y, 1);
                         }
                     }

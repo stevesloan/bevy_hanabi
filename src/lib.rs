@@ -1185,6 +1185,28 @@ impl EffectSortPoint {
     }
 }
 
+/// Optional bound on how many particles of an effect can be alive.
+///
+/// How many are is only known on the GPU, so what the CPU sizes for an effect
+/// (the passes that merge a large effect's sorted blocks, and on Android its
+/// draws) covers its whole capacity. An effect seldom near its capacity costs
+/// less with this component on the entity of its [`ParticleEffect`], kept at the
+/// most particles that can be alive after the frame's update: what was spawned
+/// within the longest particle's lifetime, for example, counted over the frames
+/// the effect was simulated.
+///
+/// Particles past the bound may not be drawn, or drawn out of order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Component, Reflect)]
+#[reflect(Component)]
+pub struct EffectAliveBound(pub u32);
+
+impl EffectAliveBound {
+    /// The most particles alive in an effect of `capacity`.
+    pub(crate) fn resolve(bound: Option<&Self>, capacity: u32) -> u32 {
+        bound.map_or(capacity, |bound| bound.0.min(capacity))
+    }
+}
+
 /// Effect shaders.
 ///
 /// Contains the final shaders for the init, update, and render passes of a
@@ -3708,6 +3730,23 @@ else { return c1; }
         assert_eq!(
             EffectSortPoint::resolve(Some(&point), &transform),
             Vec3::new(-4.0, 0.0, 9.0)
+        );
+    }
+
+    #[test]
+    fn alive_bound_is_within_the_capacity() {
+        assert_eq!(EffectAliveBound::resolve(None, 100), 100);
+        assert_eq!(
+            EffectAliveBound::resolve(Some(&EffectAliveBound(7)), 100),
+            7
+        );
+        assert_eq!(
+            EffectAliveBound::resolve(Some(&EffectAliveBound(0)), 100),
+            0
+        );
+        assert_eq!(
+            EffectAliveBound::resolve(Some(&EffectAliveBound(u32::MAX)), 100),
+            100
         );
     }
 }
