@@ -3577,7 +3577,18 @@ pub fn allocate_effects(
     let _span = bevy::log::info_span!("allocate_effects").entered();
     trace!("allocate_effects");
 
+    // Capacity of the instances still to allocate, for each effect.
+    let mut expected = HashMap::<AssetId<EffectAsset>, u32>::default();
+    for (_, extracted_effect, _, _) in &q_extracted_effects {
+        let total = expected.entry(extracted_effect.handle.id()).or_default();
+        *total = total.saturating_add(extracted_effect.capacity);
+    }
+
     for (entity, extracted_effect, has_parent, maybe_cached_effect) in &mut q_extracted_effects {
+        let remaining = expected.entry(extracted_effect.handle.id()).or_default();
+        let expected_capacity = *remaining;
+        *remaining = remaining.saturating_sub(extracted_effect.capacity);
+
         // Insert or update the effect into the EffectCache
         if let Some(mut cached_effect) = maybe_cached_effect {
             trace!("Updating EffectCache entry for entity {entity:?}...");
@@ -3590,6 +3601,7 @@ pub fn allocate_effects(
             *cached_effect = effect_cache.insert(
                 extracted_effect.handle.clone(),
                 extracted_effect.capacity,
+                expected_capacity,
                 &extracted_effect.particle_layout,
             );
         } else {
@@ -3597,6 +3609,7 @@ pub fn allocate_effects(
             let cached_effect = effect_cache.insert(
                 extracted_effect.handle.clone(),
                 extracted_effect.capacity,
+                expected_capacity,
                 &extracted_effect.particle_layout,
             );
             commands.entity(entity).insert(cached_effect);

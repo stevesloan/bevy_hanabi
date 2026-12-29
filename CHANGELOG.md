@@ -32,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can work a value out per vertex, once the vertex is placed, and read it interpolated in its
   fragment code, rather than work it out for every pixel of every overlapping particle.
 
+### Changed
+
+- The GPU buffers of an effect are sized for its instances, instead of for at least 65536
+  particles each.
+
 ### Fixed
 
 - New particles are seeded by their index in the frame's spawn, not by the slot they take.
