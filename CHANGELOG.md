@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed an effect alone in its slab drawing nothing after a change reallocated it, such as
   to its material's textures.
+- Fixed the particle buffers of a freed slab staying allocated if its effect was sorted.
 
 ## [0.20.0] 2026-11-01
 

@@ -3235,6 +3235,7 @@ pub(crate) fn on_remove_cached_effect(
     query: Query<(Entity, &MainEntity, &CachedEffect)>,
     mut effect_cache: ResMut<EffectCache>,
     mut effect_bind_groups: ResMut<EffectBindGroups>,
+    mut sort_bind_groups: ResMut<SortBindGroups>,
 ) {
     #[cfg(feature = "trace")]
     let _span = bevy::log::info_span!("on_remove_cached_effect").entered();
@@ -3255,20 +3256,45 @@ pub(crate) fn on_remove_cached_effect(
         render_entity,
         main_entity,
     );
+    remove_cached_effect(
+        cached_effect,
+        &mut effect_cache,
+        &mut effect_bind_groups,
+        &mut sort_bind_groups,
+    );
+}
+
+/// Remove an effect from the [`EffectCache`]. If it was the last one in its
+/// slab, the slab's buffers are gone, so clear the bind groups made with them:
+/// the slab's ID can be reused for a new slab with new buffers, and a cached
+/// bind group keeps the old ones allocated.
+fn remove_cached_effect(
+    cached_effect: &CachedEffect,
+    effect_cache: &mut EffectCache,
+    effect_bind_groups: &mut EffectBindGroups,
+    sort_bind_groups: &mut SortBindGroups,
+) {
+    let slab_id = cached_effect.slab_id;
+    let buffers = effect_cache.get_slab(&slab_id).map(|slab| {
+        (
+            slab.particle_buffer().id(),
+            slab.indirect_index_buffer().id(),
+        )
+    });
     let Ok(SlabState::Free) = effect_cache.remove(cached_effect) else {
         // Buffer was not affected, so all bind groups are still valid. Nothing
         // else to do.
         return;
     };
 
-    // Clear bind groups associated with the removed buffer
     trace!(
         "=> GPU particle slab #{} gone, destroying its bind groups...",
-        cached_effect.slab_id.index()
+        slab_id.index()
     );
-    effect_bind_groups
-        .particle_slabs
-        .remove(&cached_effect.slab_id);
+    effect_bind_groups.particle_slabs.remove(&slab_id);
+    if let Some((particle, indirect_index)) = buffers {
+        sort_bind_groups.remove_slab_buffers(particle, indirect_index);
+    }
 }
 
 /// Observer raised when the [`CachedEffectMetadata`] component is removed, to
@@ -3405,6 +3431,7 @@ pub fn allocate_effects(
     >,
     mut effect_cache: ResMut<EffectCache>,
     mut effect_bind_groups: ResMut<EffectBindGroups>,
+    mut sort_bind_groups: ResMut<SortBindGroups>,
 ) {
     #[cfg(feature = "trace")]
     let _span = bevy::log::info_span!("allocate_effects").entered();
@@ -3414,13 +3441,12 @@ pub fn allocate_effects(
         // Insert or update the effect into the EffectCache
         if let Some(mut cached_effect) = maybe_cached_effect {
             trace!("Updating EffectCache entry for entity {entity:?}...");
-            // If the slab was freed, also clear its bind groups: the insert
-            // below may reuse its ID for a new slab with new buffers.
-            if let Ok(SlabState::Free) = effect_cache.remove(cached_effect.as_ref()) {
-                effect_bind_groups
-                    .particle_slabs
-                    .remove(&cached_effect.slab_id);
-            }
+            remove_cached_effect(
+                cached_effect.as_ref(),
+                &mut effect_cache,
+                &mut effect_bind_groups,
+                &mut sort_bind_groups,
+            );
             *cached_effect = effect_cache.insert(
                 extracted_effect.handle.clone(),
                 extracted_effect.capacity,

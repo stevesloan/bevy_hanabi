@@ -759,6 +759,17 @@ impl SortBindGroups {
         };
         self.sort_copy_bind_groups.get(&key)
     }
+
+    /// Remove the bind groups referencing the buffers of a freed particle slab.
+    ///
+    /// A bind group keeps the buffers it binds alive, so while cached here it
+    /// also keeps their GPU memory allocated.
+    pub fn remove_slab_buffers(&mut self, particle: BufferId, indirect_index: BufferId) {
+        self.sort_fill_bind_groups
+            .retain(|key, _| key.particle != particle && key.indirect_index != indirect_index);
+        self.sort_copy_bind_groups
+            .retain(|key, _| key.indirect_index != indirect_index);
+    }
 }
 
 #[cfg(all(test, feature = "gpu_tests"))]
