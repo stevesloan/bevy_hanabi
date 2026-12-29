@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The GPU buffers of an effect are sized for its instances, instead of for at least 65536
   particles each.
+- The GPU sort of every sorted effect is recorded in a single compute pass, instead of several
+  passes for each effect instance, each of which cost the CPU a command buffer.
 
 ### Fixed
 

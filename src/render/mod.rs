@@ -1612,17 +1612,9 @@ impl GpuBufferOperations {
         utils_pipeline: &UtilsPipeline,
         compute_pass_label: Option<&str>,
     ) {
-        let queue = &self.queues[index as usize];
-        trace!(
-            "Recording GPU commands for queue #{} ({} ops)...",
-            index,
-            queue.len(),
-        );
-
-        if queue.is_empty() {
+        if self.queues[index as usize].is_empty() {
             return;
         }
-
         let mut compute_pass =
             render_context
                 .command_encoder()
@@ -1630,6 +1622,18 @@ impl GpuBufferOperations {
                     label: compute_pass_label,
                     timestamp_writes: None,
                 });
+        self.record(index, &mut compute_pass, utils_pipeline);
+    }
+
+    /// Record the operations of a queue into an already open compute pass, as
+    /// [`Self::dispatch()`] does into its own.
+    fn record(&self, index: u32, compute_pass: &mut ComputePass, utils_pipeline: &UtilsPipeline) {
+        let queue = &self.queues[index as usize];
+        trace!(
+            "Recording GPU commands for queue #{} ({} ops)...",
+            index,
+            queue.len(),
+        );
 
         let mut prev_op = None;
         let mut prev_key = None;
@@ -7490,6 +7494,12 @@ impl<'a> HanabiComputePass<'a> {
         }
     }
 
+    /// The pass itself, to set pipelines on directly.
+    fn raw(&mut self) -> &mut ComputePass<'a> {
+        self.pipeline_id = HanabiPipelineId::Invalid;
+        &mut self.compute_pass
+    }
+
     pub fn set_cached_compute_pipeline(
         &mut self,
         pipeline_id: CachedComputePipelineId,
@@ -8016,6 +8026,13 @@ fn simulate(
     if needs_sort {
         // A closure, so a sort that can't run still ends its span.
         (|render_context: &mut RenderContext| {
+            // One pass for all of it. The commands of a pass go to a command
+            // buffer of its own, which costs more CPU than a few dispatches;
+            // and what a dispatch writes to storage is visible to the next one
+            // in its pass, as it is to the next pass.
+            let mut compute_pass =
+                HanabiComputePass::new("hanabi:sort", &pipeline_cache, render_context);
+
             // Copy alive counts for sort prefix sum compute pass
             //
             // After the update pass (atomically) updated the particle alive count
@@ -8026,23 +8043,12 @@ fn simulate(
                 warn!("Missing alive count copy queue for ribbon sorting.");
                 return;
             };
-            gpu_buffer_operations.dispatch(
-                queue_index,
-                render_context,
-                &utils_pipeline,
-                Some("hanabi:sort_fill_prefix_sum"),
-            );
+            gpu_buffer_operations.record(queue_index, compute_pass.raw(), &utils_pipeline);
 
             // Sort prefix sum compute pass
             //
             // Calculate the prefix sum of the number of alive particles to sort.
             {
-                let mut compute_pass = HanabiComputePass::new(
-                    "hanabi:sort_prefix_sum",
-                    &pipeline_cache,
-                    render_context,
-                );
-
                 trace!("record commands for sort prefix sum pass...");
 
                 if compute_pass
@@ -8075,8 +8081,8 @@ fn simulate(
                 );
             }
 
-            // Compute sort fill dispatch pass - Fill the indirect dispatch structs
-            // for any batch of particles which needs sorting, based on the
+            // Fill the indirect dispatch structs for any batch of particles
+            // which needs sorting, for its fill then its sort, based on the
             // actual number of alive particles in the batch after their
             // update in the compute update pass. Since particles may die
             // during update, this may be different from the number of
@@ -8085,299 +8091,189 @@ fn simulate(
                 warn!("Missing indirect dispatch queue for ribbon sorting (fill).");
                 return;
             };
-            gpu_buffer_operations.dispatch(
-                queue_index,
-                render_context,
-                &utils_pipeline,
-                Some("hanabi:sort_fill_dispatch"),
-            );
-
-            // Compute sort sort dispatch pass - Fill the indirect dispatch structs
-            // for any batch of particles which needs sorting, based on the
-            // actual number of alive particles in the batch after their
-            // update in the compute update pass. Since particles may die
-            // during update, this may be different from the number of
-            // particles updated.
+            gpu_buffer_operations.record(queue_index, compute_pass.raw(), &utils_pipeline);
             let Some(queue_index) = batcher.sort_dispatch_queue_index else {
                 warn!("Missing indirect dispatch queue for ribbon sorting (sort).");
                 return;
             };
-            gpu_buffer_operations.dispatch(
-                queue_index,
-                render_context,
-                &utils_pipeline,
-                Some("hanabi:sort_sort_dispatch"),
-            );
+            gpu_buffer_operations.record(queue_index, compute_pass.raw(), &utils_pipeline);
 
-            // Compute sort pass
-            {
-                let effect_metadata_buffer = effects_meta.effect_metadata_buffer.buffer().unwrap();
-                let indirect_args_buffer = sort_bind_groups.indirect_args_buffer().unwrap();
+            let effect_metadata_buffer = effects_meta.effect_metadata_buffer.buffer().unwrap();
+            let indirect_args_buffer = sort_bind_groups.indirect_args_buffer().unwrap();
+            let spawner_aligned_size = effects_meta.spawner_buffer.aligned_size();
+            assert!(spawner_aligned_size >= GpuSpawnerParams::min_size().get() as usize);
 
-                // Loop on batches and find those which need sorting
-                for effect_batch in batcher.iter() {
-                    if !effect_batch.layout_flags.needs_sort() {
+            // Loop on batches and find those which need sorting
+            for effect_batch in batcher.iter() {
+                if !effect_batch.layout_flags.needs_sort() {
+                    continue;
+                }
+                trace!("Processing effect batch for sorting...");
+                assert!(sort::sort_key_offsets(&effect_batch.particle_layout).is_some());
+
+                let Some(effect_buffer) = effect_cache.get_slab(&effect_batch.slab_id) else {
+                    warn!("Missing sort-fill effect buffer.");
+                    continue;
+                };
+                let particle_buffer = effect_buffer.particle_buffer();
+                let indirect_index_buffer = effect_buffer.indirect_index_buffer();
+
+                // Loop on individual effects instances in the batch. Currently
+                // we can't sort an entire batch at once, only a
+                // single instance. This is in part because each
+                // instance already requires 2 keys to sort (RIBBON_ID + AGE),
+                // and it's not clear that adding a third key is
+                // faster than doing multiple dispatches.
+                for (effect_index, effect_data) in effect_batch.effect_data.iter().enumerate() {
+                    let Some(fill_indirect_dispatch_index) =
+                        effect_data.sort_fill_indirect_dispatch_index
+                    else {
                         continue;
-                    }
-                    trace!("Processing effect batch for sorting...");
-                    assert!(sort::sort_key_offsets(&effect_batch.particle_layout).is_some());
-
-                    let Some(effect_buffer) = effect_cache.get_slab(&effect_batch.slab_id) else {
-                        warn!("Missing sort-fill effect buffer.");
+                    };
+                    let Some(sort_indirect_dispatch_index) =
+                        effect_data.sort_indirect_dispatch_index
+                    else {
+                        continue;
+                    };
+                    let fill_indirect_offset = sort_bind_groups
+                        .get_indirect_args_byte_offset(fill_indirect_dispatch_index);
+                    let sort_indirect_offset = sort_bind_groups
+                        .get_indirect_args_byte_offset(sort_indirect_dispatch_index);
+                    let spawner_offset = (effect_batch.spawner_base + effect_index as u32)
+                        * spawner_aligned_size as u32;
+                    let Some(spawner_buffer) = effects_meta.spawner_buffer.buffer() else {
+                        warn!("Missing spawner buffer for sorting.");
                         continue;
                     };
 
-                    // Loop on individual effects instances in the batch. Currently
-                    // we can't sort an entire batch at once, only a
-                    // single instance. This is in part because each
-                    // instance already requires 2 keys to sort (RIBBON_ID + AGE),
-                    // and it's not clear that adding a third key is
-                    // faster than doing multiple dispatches.
-                    for (effect_index, effect_data) in effect_batch.effect_data.iter().enumerate() {
-                        let Some(fill_indirect_dispatch_index) =
-                            effect_data.sort_fill_indirect_dispatch_index
+                    // Fill the sort buffer with the key-value pairs to sort
+                    {
+                        compute_pass.insert_debug_marker("hanabi:sort_fill");
+                        let Some(pipeline_id) = sort_bind_groups
+                            .get_sort_fill_pipeline_id(&effect_batch.particle_layout)
                         else {
+                            warn!("Missing sort-fill pipeline.");
                             continue;
                         };
-                        let Some(sort_indirect_dispatch_index) =
-                            effect_data.sort_indirect_dispatch_index
-                        else {
+                        if compute_pass
+                            .set_cached_compute_pipeline(pipeline_id)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let Some(bind_group) = sort_bind_groups.sort_fill_bind_group(
+                            particle_buffer.id(),
+                            indirect_index_buffer.id(),
+                            effect_metadata_buffer.id(),
+                            spawner_buffer.id(),
+                        ) else {
+                            warn!("Missing sort-fill bind group.");
                             continue;
                         };
-                        let fill_indirect_offset = sort_bind_groups
-                            .get_indirect_args_byte_offset(fill_indirect_dispatch_index);
-                        let sort_indirect_offset = sort_bind_groups
-                            .get_indirect_args_byte_offset(sort_indirect_dispatch_index);
+                        compute_pass.set_bind_group(0, bind_group, &[spawner_offset]);
+                        compute_pass.dispatch_workgroups_indirect(
+                            indirect_args_buffer,
+                            fill_indirect_offset,
+                        );
+                    }
 
-                        // Fill the sort buffer with the key-value pairs to sort
+                    // Block-sort particles
+                    {
+                        compute_pass.insert_debug_marker("hanabi:sort_blocks");
+                        if compute_pass
+                            .set_cached_compute_pipeline(sort_bind_groups.sort_pipeline_id())
+                            .is_err()
                         {
-                            let mut compute_pass = HanabiComputePass::new(
-                                "hanabi:sort_fill",
-                                &pipeline_cache,
-                                render_context,
-                            );
-                            compute_pass.push_debug_group("hanabi:sort_fill");
-
-                            let Some(pipeline_id) = sort_bind_groups
-                                .get_sort_fill_pipeline_id(&effect_batch.particle_layout)
-                            else {
-                                warn!("Missing sort-fill pipeline.");
-                                compute_pass.insert_debug_marker("ERROR:MissingSortFillPipeline");
-                                continue;
-                            };
-                            if compute_pass
-                                .set_cached_compute_pipeline(pipeline_id)
-                                .is_err()
-                            {
-                                compute_pass
-                                    .insert_debug_marker("ERROR:FailedToSetSortFillPipeline");
-                                compute_pass.pop_debug_group();
-                                return;
-                            }
-
-                            let spawner_aligned_size = effects_meta.spawner_buffer.aligned_size();
-                            assert!(
-                                spawner_aligned_size >= GpuSpawnerParams::min_size().get() as usize
-                            );
-                            let spawner_offset = (effect_batch.spawner_base + effect_index as u32)
-                                * spawner_aligned_size as u32;
-
-                            let particle_buffer = effect_buffer.particle_buffer();
-                            let indirect_index_buffer = effect_buffer.indirect_index_buffer();
-                            let Some(spawner_buffer) = effects_meta.spawner_buffer.buffer() else {
-                                warn!("Missing spawner buffer for sort-fill.");
-                                compute_pass
-                                    .insert_debug_marker("ERROR:MissingSortFillSpawnerBuffer");
-                                continue;
-                            };
-                            let Some(bind_group) = sort_bind_groups.sort_fill_bind_group(
-                                particle_buffer.id(),
-                                indirect_index_buffer.id(),
-                                effect_metadata_buffer.id(),
-                                spawner_buffer.id(),
-                            ) else {
-                                warn!("Missing sort-fill bind group.");
-                                compute_pass.insert_debug_marker("ERROR:MissingSortFillBindGroup");
-                                continue;
-                            };
-                            compute_pass.set_bind_group(0, bind_group, &[spawner_offset]);
-
-                            compute_pass.dispatch_workgroups_indirect(
-                                indirect_args_buffer,
-                                fill_indirect_offset,
-                            );
-                            compute_pass.pop_debug_group();
+                            return;
                         }
-
-                        // Block-sort particles
-                        {
-                            let mut compute_pass = HanabiComputePass::new(
-                                "hanabi:sort",
-                                &pipeline_cache,
-                                render_context,
-                            );
-                            compute_pass.push_debug_group("hanabi:sort");
-
-                            if compute_pass
-                                .set_cached_compute_pipeline(sort_bind_groups.sort_pipeline_id())
-                                .is_err()
-                            {
-                                compute_pass.insert_debug_marker("ERROR:FailedToSetSortPipeline");
-                                compute_pass.pop_debug_group();
-                                return;
-                            }
-
-                            let Some(bind_group) = sort_bind_groups.sort_bind_group() else {
-                                warn!("Missing sort bind group.");
-                                compute_pass.insert_debug_marker("ERROR:MissingSortBindGroup");
-                                continue;
-                            };
-                            compute_pass.set_bind_group(0, bind_group, &[]);
-                            compute_pass.dispatch_workgroups_indirect(
-                                indirect_args_buffer,
-                                sort_indirect_offset,
-                            );
-
-                            compute_pass.pop_debug_group();
-                        }
-
-                        // If the number of particles is larger than the block size
-                        // (1024), we need to dispatch mergesort
-                        // passes to merge pairs of lists until the full list is
-                        // sorted. Since we don't know (from CPU) the number of
-                        // particles, and so the
-                        // number of required passes, we over-estimate from the
-                        // total effect capacity.
-                        let block_size = 1024; // see shader
-                        let num_blocks = effect_batch.capacity.div_ceil(block_size);
-                        let num_passes = if num_blocks > 1 {
-                            32 - (num_blocks - 1).leading_zeros() // log2(n-1) rounded up
-                        } else {
-                            0
+                        let Some(bind_group) = sort_bind_groups.sort_bind_group() else {
+                            warn!("Missing sort bind group.");
+                            continue;
                         };
-                        if num_passes > 0 {
-                            let pipeline_id = sort_bind_groups.sort_merge_pipeline_id();
-                            let Some(bind_group) = sort_bind_groups.sort_merge_bind_group() else {
-                                warn!("Missing sort bind group.");
-                                return;
-                            };
+                        compute_pass.set_bind_group(0, bind_group, &[]);
+                        compute_pass.dispatch_workgroups_indirect(
+                            indirect_args_buffer,
+                            sort_indirect_offset,
+                        );
+                    }
 
-                            for ipass in 0..num_passes {
-                                // A separate compute pass provides the
-                                // storage-buffer visibility
-                                // guarantee required before the next ping-pong
-                                // merge stage reads
-                                // this stage's output.
-                                let mut compute_pass = HanabiComputePass::new(
-                                    "hanabi:sort_merge",
-                                    &pipeline_cache,
-                                    render_context,
-                                );
-                                compute_pass.push_debug_group("hanabi:sort_merge");
-                                if compute_pass
-                                    .set_cached_compute_pipeline(pipeline_id)
-                                    .is_err()
-                                {
-                                    compute_pass
-                                        .insert_debug_marker("ERROR:FailedToSetSortMergePipeline");
-                                    compute_pass.pop_debug_group();
-                                    return;
-                                }
-
-                                let offset = sort_bind_groups.merge_params_buffer().dynamic_offset(
-                                    SortBindGroups::COPY_SOURCE_PARAM_COUNT + ipass as usize,
-                                );
-                                compute_pass.set_bind_group(0, bind_group, &[offset]);
-
-                                // One thread per item, up to the capacity
-                                // since the count is only known on the GPU;
-                                // rows of `MAX_WORKGROUPS_PER_ROW` (see
-                                // shader).
-                                let [x, y] = merge_workgroups(effect_batch.capacity);
-                                compute_pass.dispatch_workgroups(x, y, 1);
-
-                                compute_pass.pop_debug_group();
-                            }
-                        }
-
-                        // Copy the sorted indices back into the indirect index
-                        // buffer.
+                    // If the number of particles is larger than the block size
+                    // (1024), we need to dispatch mergesort
+                    // passes to merge pairs of lists until the full list is
+                    // sorted. Since we don't know (from CPU) the number of
+                    // particles, and so the
+                    // number of required passes, we over-estimate from the
+                    // total effect capacity.
+                    let block_size = 1024; // see shader
+                    let num_blocks = effect_batch.capacity.div_ceil(block_size);
+                    let num_passes = if num_blocks > 1 {
+                        32 - (num_blocks - 1).leading_zeros() // log2(n-1) rounded up
+                    } else {
+                        0
+                    };
+                    if num_passes > 0 {
+                        compute_pass.insert_debug_marker("hanabi:sort_merge");
+                        if compute_pass
+                            .set_cached_compute_pipeline(sort_bind_groups.sort_merge_pipeline_id())
+                            .is_err()
                         {
-                            let mut compute_pass = HanabiComputePass::new(
-                                "hanabi:sort_copy",
-                                &pipeline_cache,
-                                render_context,
-                            );
-                            compute_pass.push_debug_group("hanabi:copy_sorted_indices");
-
-                            let pipeline_id = sort_bind_groups.sort_copy_pipeline_id();
-                            if compute_pass
-                                .set_cached_compute_pipeline(pipeline_id)
-                                .is_err()
-                            {
-                                compute_pass
-                                    .insert_debug_marker("ERROR:FailedToSetSortCopyPipeline");
-                                compute_pass.pop_debug_group();
-                                return;
-                            }
-
-                            let spawner_aligned_size = effects_meta.spawner_buffer.aligned_size();
-                            assert!(
-                                spawner_aligned_size >= GpuSpawnerParams::min_size().get() as usize
-                            );
-                            let spawner_offset = (effect_batch.spawner_base + effect_index as u32)
-                                * spawner_aligned_size as u32;
-
-                            let indirect_index_buffer = effect_buffer.indirect_index_buffer();
-                            let Some(spawner_buffer) = effects_meta.spawner_buffer.buffer() else {
-                                warn!("Missing spawner buffer for sort-copy.");
-                                compute_pass
-                                    .insert_debug_marker("ERROR:MissingSortCopySpawnerBuffer");
-                                continue;
-                            };
-                            let Some(draw_indirect_buffer) =
-                                effects_meta.draw_indirect_args_buffer.buffer()
-                            else {
-                                warn!("Missing draw indirect buffer for sort-copy.");
-                                compute_pass.insert_debug_marker("ERROR:MissingSortCopyDrawBuffer");
-                                compute_pass.pop_debug_group();
-                                continue;
-                            };
-                            let Some(bind_group) = sort_bind_groups.sort_copy_bind_group(
-                                indirect_index_buffer.id(),
-                                effect_metadata_buffer.id(),
-                                spawner_buffer.id(),
-                                draw_indirect_buffer.id(),
-                            ) else {
-                                warn!("Missing sort-copy bind group.");
-                                compute_pass.insert_debug_marker("ERROR:MissingSortCopyBindGroup");
-                                continue;
-                            };
-                            let copy_source_offset = sort_bind_groups
-                                .merge_params_buffer()
-                                .dynamic_offset(num_passes as usize % 2);
-                            compute_pass.set_bind_group(
-                                0,
-                                bind_group,
-                                &[spawner_offset, copy_source_offset],
-                            );
-
-                            compute_pass.dispatch_workgroups_indirect(
-                                indirect_args_buffer,
-                                fill_indirect_offset,
-                            );
-
-                            compute_pass.pop_debug_group();
+                            return;
                         }
+                        let Some(bind_group) = sort_bind_groups.sort_merge_bind_group() else {
+                            warn!("Missing sort bind group.");
+                            return;
+                        };
+                        for ipass in 0..num_passes {
+                            let offset = sort_bind_groups.merge_params_buffer().dynamic_offset(
+                                SortBindGroups::COPY_SOURCE_PARAM_COUNT + ipass as usize,
+                            );
+                            compute_pass.set_bind_group(0, bind_group, &[offset]);
 
-                        // The sort-fill pass uses this counter as an atomic append
-                        // index. It must remain valid through
-                        // the block-sort, merge, and copy passes, then be
-                        // cleared before sorting the next effect instance.
-                        render_context.command_encoder().clear_buffer(
-                            sort_bind_groups.sort_buffer(),
+                            // One thread per item, up to the capacity
+                            // since the count is only known on the GPU;
+                            // rows of `MAX_WORKGROUPS_PER_ROW` (see
+                            // shader).
+                            let [x, y] = merge_workgroups(effect_batch.capacity);
+                            compute_pass.dispatch_workgroups(x, y, 1);
+                        }
+                    }
+
+                    // Copy the sorted indices back into the indirect index
+                    // buffer.
+                    {
+                        compute_pass.insert_debug_marker("hanabi:sort_copy");
+                        if compute_pass
+                            .set_cached_compute_pipeline(sort_bind_groups.sort_copy_pipeline_id())
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let Some(draw_indirect_buffer) =
+                            effects_meta.draw_indirect_args_buffer.buffer()
+                        else {
+                            warn!("Missing draw indirect buffer for sort-copy.");
+                            continue;
+                        };
+                        let Some(bind_group) = sort_bind_groups.sort_copy_bind_group(
+                            indirect_index_buffer.id(),
+                            effect_metadata_buffer.id(),
+                            spawner_buffer.id(),
+                            draw_indirect_buffer.id(),
+                        ) else {
+                            warn!("Missing sort-copy bind group.");
+                            continue;
+                        };
+                        let copy_source_offset = sort_bind_groups
+                            .merge_params_buffer()
+                            .dynamic_offset(num_passes as usize % 2);
+                        compute_pass.set_bind_group(
                             0,
-                            Some(4),
+                            bind_group,
+                            &[spawner_offset, copy_source_offset],
+                        );
+                        compute_pass.dispatch_workgroups_indirect(
+                            indirect_args_buffer,
+                            fill_indirect_offset,
                         );
                     }
                 }
